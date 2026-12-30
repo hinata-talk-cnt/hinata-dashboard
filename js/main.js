@@ -1,14 +1,33 @@
-import { state, genKanji, isDateInPeriod, formatDateStr } from './store.js';
+import { state, genKanji, formatDateStr } from './store.js';
+import { getPeriodAggregate } from './periodStats.js';
 import { renderCalendarWidget, shiftCal } from './calendar.js';
 import { renderRankingView, renderMemberCatalog, renderRecordPage } from './views.js';
 import { openModal, closeModal, openMonthlyRankingModal, openDailyRankingModal, updateModalContent, shiftModalPeriod } from './modal.js';
+import { readUrlParams, syncTabUrl, syncPeriodUrl, syncRecordTypeUrl, syncFifthGenUrl } from './urlState.js';
+import { initShareButton } from './share.js';
+import { initViewportToggle } from './viewport.js';
 
-// キャッシュバスティング用：ファイルの読み込み時に常に最新のデータを取得するためのタイムスタンプ
-const DATA_VER = new Date().getTime();
-
-const fetchJson = url => fetch(url).then(res => {
+// 常に最新のデータを使うため、毎回サーバーに更新確認（条件付きリクエスト）を行う。
+// 変更が無ければ 304 が返り、約2MBのdata.jsonを再ダウンロードしない。
+const fetchJson = url => fetch(url, { cache: 'no-cache' }).then(res => {
     if (!res.ok) throw new Error(`${url}: ${res.status}`);
     return res.json();
+});
+
+/**
+ * Chart.js（CDN・defer読み込み）の読み込み完了を待つ。
+ * ?mem= の復元は init 中に new Chart まで到達するため、その場合のみ使用する。
+ * （タイムアウトしても先へ進む＝従来どおりの挙動）
+ */
+const waitForChart = (timeoutMs = 5000) => new Promise(resolve => {
+    if (window.Chart) return resolve();
+    const started = Date.now();
+    const timer = setInterval(() => {
+        if (window.Chart || Date.now() - started > timeoutMs) {
+            clearInterval(timer);
+            resolve();
+        }
+    }, 50);
 });
 
 /**
@@ -19,14 +38,18 @@ const init = async () => {
     try {
         // Promise.all を使い、ログデータとメンバー情報のJSONを並列で取得
         const [logs, addLogs, members] = await Promise.all([
-            fetchJson(`data.json?v=${DATA_VER}`), 
-            fetchJson(`add_data.json?v=${DATA_VER}`).catch(() => []), 
-            fetchJson(`members.json?v=${DATA_VER}`)
+            fetchJson('data.json'), 
+            fetchJson('add_data.json').catch(() => []), 
+            fetchJson('members.json'),
+            // メンバー詳細モーダル付きURLの復元に備え、Chart.js の読み込みも並行して待つ
+            readUrlParams().mem ? waitForChart() : null
         ]);
         
         const processedAddLogs = addLogs.map(l => ({ ...l, additional: true }));
         
         state.allLogs = logs.concat(processedAddLogs); 
+        // add_data.json 由来（additional: true）を除いた、通常の集計対象ログ
+        state.baseLogs = state.allLogs.filter(l => !l.additional);
         state.allMembers = members;
         
         // メンバーデータの初期セットアップ（カラー設定のフォールバックと、高速検索用Mapの作成）
@@ -57,9 +80,6 @@ const init = async () => {
     }
 };
 
-// アプリの実行
-init();
-
 /**
  * 読み込んだ全ログデータを走査し、アプリ全体の「開始日」「終了日」や、
  * 各メンバーの実質的な「活動期間（加入日〜卒業日/最終データ日）」を計算する関数
@@ -68,8 +88,7 @@ function processDataRange() {
     let maxTs = 0;
     
     // 1. 全データから、アプリ全体で扱う日付の最小値(min)と最大値(max)を取得
-    state.allLogs.forEach(l => { 
-        if (l.additional) return;
+    state.baseLogs.forEach(l => { 
         const c = Number(l.count) || 0;
         if (l.date && c > 0) { 
             const d = new Date(l.date); 
@@ -96,8 +115,7 @@ function processDataRange() {
 
     // 2. メンバー個別の「最初の送信日」と「最後の送信日」を特定
     state.allMembers.forEach(m => { m.firstLogDate = null; m.lastLogDate = null; });
-    state.allLogs.forEach(l => {
-        if (l.additional) return;
+    state.baseLogs.forEach(l => { 
         const count = Number(l.count) || 0;
         if (count > 0 && state.memberMap[l.name]) {
             const d = new Date(l.date); 
@@ -148,8 +166,9 @@ function initApp() {
     let grandTotal = 0;
     
     // 存在する「年月」「年」をSetに集約しつつ、全期間の総件数を計算
-    state.allLogs.forEach(l => { 
-        if (l.additional) return;
+    // 月別（年*100+月）・年別/半期別の合計も、同じ1回の走査でまとめて集計する
+    const monthTotals = {}, yearTotals = {};
+    state.baseLogs.forEach(l => { 
         const c = Number(l.count) || 0;
         if (l.date && c > 0) { 
             const p = l.date.split('/'); 
@@ -157,22 +176,23 @@ function initApp() {
             years.add(p[0]); 
             grandTotal += c; 
         } 
+        const [ly, lm] = l.date.split('/').map(Number);
+        monthTotals[ly * 100 + lm] = (monthTotals[ly * 100 + lm] || 0) + c;
+        const yt = yearTotals[ly] || (yearTotals[ly] = { tY: 0, tH1: 0, tH2: 0 });
+        yt.tY += c;
+        if (lm <= 6) yt.tH1 += c; else yt.tH2 += c;
     });
     
     // 新しい順にソート
-    const sortedMonths = Array.from(months).sort((a, b) => new Date(`${b}/1`) - new Date(`${a}/1`));
+    // "YYYY/MM"（ゼロ埋め）なので文字列比較で新しい順になる
+    const sortedMonths = Array.from(months).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
     const sortedYears = Array.from(years).sort().reverse();
 
     // --- 月別アーカイブリストの生成 ---
     const archiveList = document.getElementById('archiveList');
     sortedMonths.forEach(ym => {
-        let count = 0; 
         const [y, m] = ym.split('/').map(Number);
-        state.allLogs.forEach(l => { 
-            if (l.additional) return;
-            const p = l.date.split('/').map(Number); 
-            if (p[0] === y && p[1] === m) count += (Number(l.count) || 0); 
-        });
+        const count = monthTotals[y * 100 + m] || 0;
         const li = document.createElement('li'); 
         li.className = 'archive-item';
         li.innerHTML = `<span>${ym.replace('/', '年')}月</span><span class="archive-count">${count.toLocaleString()}件</span>`;
@@ -191,18 +211,8 @@ function initApp() {
 
     sortedYears.forEach(yStr => {
         const yNum = Number(yStr);
-        let tY = 0, tH1 = 0, tH2 = 0;
-        
-        // 年間、上半期、下半期のそれぞれの合計件数を計算
-        state.allLogs.forEach(l => { 
-            if (l.additional) return;
-            const p = l.date.split('/').map(Number); 
-            const c = Number(l.count) || 0; 
-            if (p[0] === yNum) { 
-                tY += c; 
-                if (p[1] <= 6) tH1 += c; else tH2 += c; 
-            } 
-        });
+        // 年間、上半期、下半期のそれぞれの合計件数（上の走査で集計済み）
+        const { tY, tH1, tH2 } = yearTotals[yNum] || { tY: 0, tH1: 0, tH2: 0 };
         
         // リストアイテムをDOMに追加するヘルパー関数
         const addItem = (type, label, count) => {
@@ -228,10 +238,7 @@ function initApp() {
     genSel2.innerHTML = genHtml;
 
     // --- アプリの初期表示 ---
-    const urlParams = new URLSearchParams(window.location.search);
-    const tabParam = urlParams.get('tab');
-    const tParam = urlParams.get('t');
-    const vParam = urlParams.get('v');
+    const { tab: tabParam, t: tParam, v: vParam, mem: memParam, gen: genParam, rt: rtParam, fifth: fifthParam } = readUrlParams();
 
     // 1. まずデフォルトの集計期間をセット（ここで一旦データタブとして初期化されます）
     if (tParam && vParam) {
@@ -245,19 +252,15 @@ function initApp() {
     // 2. URLの指示に合わせて、メンバーや記録のタブ・状態を復元して上書き
     if (tabParam === 'members') {
         setAppMode('members');
-        const memParam = urlParams.get('mem');
         if (memParam && state.memberMap[memParam]) {
             // モーダル（詳細画面）を開いた状態で復元
             openModal(memParam, vParam || 'all:all');
         } else {
             // 期生の絞り込み状態を復元
-            const genParam = urlParams.get('gen');
             if (genParam) document.getElementById('genSelector2').value = genParam;
         }
     } else if (tabParam === 'records') {
         setAppMode('records');
-        const rtParam = urlParams.get('rt');
-        const fifthParam = urlParams.get('5th');
         if (rtParam) document.getElementById('recordTypeSelector').value = rtParam;
         if (fifthParam === '1') {
             const cb = document.getElementById('recordSince5thGen');
@@ -270,11 +273,7 @@ function initApp() {
 
     const latestDateDisplay = document.getElementById('latestDateDisplay');
     if (latestDateDisplay && state.maxDateObj) {
-        const d = state.maxDateObj;
-        const yyyy = d.getFullYear();
-        const mm = String(d.getMonth() + 1).padStart(2, '0');
-        const dd = String(d.getDate()).padStart(2, '0');
-        latestDateDisplay.innerText = `${yyyy}/${mm}/${dd}`;
+        latestDateDisplay.innerText = formatDateStr(state.maxDateObj);
     }
 
     // ▼カスタム期間カレンダーの最大値（最新データ日）を自動セット
@@ -317,12 +316,7 @@ export function selectPeriod(type, value) {
     
     // モバイルでサイドバーが開いている場合は閉じる処理
     const sidebar = document.getElementById('sidebar');
-    const sidebarOverlay = document.getElementById('sidebarOverlay');
-    if (sidebar && sidebar.classList.contains('open')) { 
-        sidebar.classList.remove('open'); 
-        sidebarOverlay.classList.remove('open'); 
-        document.body.classList.remove('no-scroll'); 
-    }
+    if (sidebar && sidebar.classList.contains('open')) closeSidebar();
     
     // 期間を変更した際は自動的に「データタブ」に切り替え
     setAppMode('analytics');
@@ -335,11 +329,8 @@ export function selectPeriod(type, value) {
     });
 
     // URLを現在の表示に合わせて自動更新する
-    const currentUrl = new URL(window.location);
-    currentUrl.searchParams.set('t', type);
-    currentUrl.searchParams.set('v', value);
     // ページ遷移なしでURLバーの表示だけを書き換える
-    window.history.pushState(null, '', currentUrl.toString()); 
+    syncPeriodUrl(type, value);
 }
 
 /**
@@ -360,33 +351,7 @@ function setAppMode(m) {
     document.getElementById('viewRecords').classList.toggle('active', m === 'records'); 
 
     // 現在のタブに必要な情報だけでクリーンなURLを再構築する
-    const currentUrl = new URL(window.location);
-    const cleanParams = new URLSearchParams();
-    cleanParams.set('tab', m);
-    
-    if (m === 'analytics') {
-        if (state.currentFilter.type !== 'all') {
-            cleanParams.set('t', state.currentFilter.type);
-            cleanParams.set('v', state.currentFilter.value);
-        }
-    } else if (m === 'members') {
-        const modal = document.getElementById('modal');
-        if (modal && modal.style.display === 'block' && state.currentModalMember) {
-            cleanParams.set('mem', state.currentModalMember);
-            const pVal = document.getElementById('modalPeriodSelector').value;
-            if (pVal && pVal !== 'all') cleanParams.set('v', pVal);
-        } else {
-            const genVal = document.getElementById('genSelector2').value;
-            if (genVal !== 'all') cleanParams.set('gen', genVal);
-        }
-    } else if (m === 'records') {
-        cleanParams.set('rt', document.getElementById('recordTypeSelector').value);
-        const cb = document.getElementById('recordSince5thGen');
-        if (cb && cb.checked) cleanParams.set('5th', '1');
-    }
-    
-    currentUrl.search = cleanParams.toString();
-    window.history.pushState(null, '', currentUrl.toString());
+    syncTabUrl(m);
 }
 
 /**
@@ -394,18 +359,8 @@ function setAppMode(m) {
  * 上部の4つの統計ボックスと、メインエリアのランキングを更新する関数
  */
 function updateDashboard() {
-    let total = 0, daysSet = new Set(), memTotal = {};
-    
-    // 現在のフィルターに合致するログを集計
-    state.allLogs.forEach(l => { 
-        if (l.additional) return;
-        if (isDateInPeriod(l.date, state.currentFilter)) { 
-            const c = Number(l.count) || 0; 
-            total += c; 
-            if (c > 0) daysSet.add(l.date); // データが存在する日数をカウント
-            memTotal[l.name] = (memTotal[l.name] || 0) + c; 
-        } 
-    });
+    // 現在のフィルターに合致するログの集計（ランキング表と共有。データが存在する日数は activeDayCount）
+    const { total, activeDayCount, totals: memTotal } = getPeriodAggregate();
 
     // 「最多送信メンバー（TOP MEMBER）」を算出
     let maxCount = 0, topMembers = [];
@@ -445,8 +400,8 @@ function updateDashboard() {
     // 統計ボックスに数値を反映
     document.getElementById('pageTitle').innerText = titleText;
     document.getElementById('valStat1').innerText = total.toLocaleString();
-    document.getElementById('valStat3').innerText = `${daysSet.size}日`;
-    document.getElementById('valStat4').innerText = daysSet.size ? (total / daysSet.size).toFixed(1) : 0.0;
+    document.getElementById('valStat3').innerText = `${activeDayCount}日`;
+    document.getElementById('valStat4').innerText = activeDayCount ? (total / activeDayCount).toFixed(1) : 0.0;
     
     const subStat2 = document.getElementById('subStat2');
     if (subStat2) subStat2.innerText = `${maxCount.toLocaleString()}件`;
@@ -550,9 +505,7 @@ function bindEvents() {
     document.getElementById('recordTypeSelector').onchange = () => {
         renderRecordPage();
         // プルダウン切り替え時にURLの rt パラメータを更新する
-        const currentUrl = new URL(window.location);
-        currentUrl.searchParams.set('rt', document.getElementById('recordTypeSelector').value);
-        window.history.pushState(null, '', currentUrl.toString());
+        syncRecordTypeUrl(document.getElementById('recordTypeSelector').value);
     };
 
     // 5期生比較チェックボックスのイベントリスナー
@@ -560,13 +513,7 @@ function bindEvents() {
     if (recordSince5thGen) recordSince5thGen.onchange = () => {
         renderRecordPage();
         // チェックボックス切り替え時にもURLを更新する
-        const currentUrl = new URL(window.location);
-        if (recordSince5thGen.checked) {
-            currentUrl.searchParams.set('5th', '1');
-        } else {
-            currentUrl.searchParams.delete('5th');
-        }
-        window.history.pushState(null, '', currentUrl.toString());
+        syncFifthGenUrl(recordSince5thGen.checked);
     };
 
     // カレンダーの日付マス（.cal-day）クリック時のイベント委譲
@@ -591,11 +538,7 @@ function bindEvents() {
             document.body.classList.add('no-scroll'); 
         };
     }
-    const closeSidebarFn = () => { 
-        sidebar.classList.remove('open'); 
-        sidebarOverlay.classList.remove('open'); 
-        document.body.classList.remove('no-scroll'); 
-    };
+    const closeSidebarFn = closeSidebar;
     if (closeSidebarBtn) closeSidebarBtn.onclick = closeSidebarFn;
     if (sidebarOverlay) sidebarOverlay.onclick = closeSidebarFn;
 }
@@ -636,6 +579,17 @@ function shiftPeriod(offset) {
 }
 
 /**
+ * モバイル用サイドバーとオーバーレイを閉じ、背景スクロールのロックを解除する
+ */
+function closeSidebar() {
+    const sidebar = document.getElementById('sidebar');
+    const sidebarOverlay = document.getElementById('sidebarOverlay');
+    sidebar.classList.remove('open');
+    sidebarOverlay.classList.remove('open');
+    document.body.classList.remove('no-scroll');
+}
+
+/**
  * メンバー詳細モーダルで、「前のメンバー / 次のメンバー」ボタンを押した際の関数
  * @param {number} offset - 移動量（1 または -1）
  */
@@ -656,146 +610,41 @@ function switchModalMember(offset) {
     openModal(targetList[newIndex], document.getElementById('modalPeriodSelector').value);
 }
 
-const toggleBtn = document.getElementById('toggleViewBtn');
-const viewportMeta = document.querySelector('meta[name="viewport"]');
-const warningBanner = document.getElementById('mobileWarningBanner');
-const warningText = document.getElementById('warningText');
-
-// 記憶している設定を読み込む
-let isPCView = false;
-try { isPCView = localStorage.getItem('isPCView') === 'true'; } catch (e) {}
-
-// 表示を切り替える関数
-function applyView() {
-    if (isPCView) {
-        // PC表示モード
-        viewportMeta.setAttribute('content', 'width=1200');
-        if (toggleBtn) toggleBtn.innerHTML = '📱 スマホ表示';
-        if (warningText) warningText.innerHTML = '💡 現在PCレイアウトで表示中';
-        
-        // 画面幅が1200pxになるとCSSでバナーが消えてしまうのを防ぐ
-        if (warningBanner) warningBanner.style.display = 'flex'; 
-    } else {
-        // スマホ表示モード（通常）
-        viewportMeta.setAttribute('content', 'width=device-width, initial-scale=1.0');
-        if (toggleBtn) toggleBtn.innerHTML = '💻 PC表示';
-        if (warningText) warningText.innerHTML = '⚠️ 当サイトはPC環境での閲覧を推奨しています';
-        
-        // スタイルを空にして、CSSの本来のルール（PCなら隠す、スマホなら出す）に戻す
-        if (warningBanner) warningBanner.style.display = ''; 
-    }
-}
-
-// ページ読み込み時に実行
-applyView();
-
-// ボタンが押された時の処理
-if (toggleBtn) {
-    toggleBtn.addEventListener('click', () => {
-        isPCView = !isPCView; // 状態を反転
-        try { localStorage.setItem('isPCView', isPCView); } catch (e) {}
-        applyView(); // 画面に反映
-    });
-}
-
-// シェアボタンを押した時の処理
-const EMOJI_RE = /[\p{Extended_Pictographic}\uFE0F\u200D]/gu;
-const shareBtn = document.getElementById('dynamicShareBtn');
-if (shareBtn) {
-    shareBtn.addEventListener('click', function(e) {
-        e.preventDefault();
-
-        const mode = state.currentAppMode || 'analytics';
-        let shareParams = new URLSearchParams();
-        let titleText = "日向坂46メッセージ集計";
-
-        if (mode === 'analytics') {
-            const type = state.currentFilter.type;
-            const val = state.currentFilter.value;
-            const pageTitle = document.getElementById('pageTitle').innerText;
-
-            titleText += ` [${pageTitle}]`;
-
-            if (type !== 'all') {
-                shareParams.append('tab', 'analytics');
-                shareParams.append('t', type);
-                shareParams.append('v', val);
-            }
-
-        } else if (mode === 'members') {
-            const modal = document.getElementById('modal');
-            if (modal && modal.style.display === 'block' && state.currentModalMember) {
-                titleText += ` [${state.currentModalMember} 詳細]`;
-                shareParams.append('tab', 'members');
-                shareParams.append('mem', state.currentModalMember);
-                const pVal = document.getElementById('modalPeriodSelector').value;
-                if (pVal && pVal !== 'all') shareParams.append('v', pVal);
-            } else {
-                titleText += ` [メンバー一覧]`;
-                shareParams.append('tab', 'members');
-                const genVal = document.getElementById('genSelector2').value;
-                if (genVal !== 'all') shareParams.append('gen', genVal);
-            }
-
-        } else if (mode === 'records') {
-            const rtSelect = document.getElementById('recordTypeSelector');
-            const selectedOption = rtSelect.options[rtSelect.selectedIndex];
-            
-            // 1. 選ばれた項目のテキストから絵文字を除去（前後の空白も削除）
-            const rawText = selectedOption.text;
-            const rtText = rawText.replace(EMOJI_RE, '').trim();
-
-            // 2. 選ばれた項目の親（optgroup）のラベルを取得して「日次記録」などを抽出
-            let category = "記録";
-            const parentOptGroup = selectedOption.parentElement;
-            if (parentOptGroup && parentOptGroup.tagName === 'OPTGROUP') {
-                // "▼ 日次記録 (Daily)" などの文字から、"▼" や "(Daily)" の部分を削り落として綺麗にする
-                category = parentOptGroup.label.replace(/▼\s*|\s*\(.*?\)/g, '').trim();
-            }
-            
-            const cb = document.getElementById('recordSince5thGen');
-            const is5thOnly = (cb && cb.checked);
-
-            // 「[日次記録: 送信件数]」のようにフォーマット
-            titleText += ` [${category}: ${rtText}${is5thOnly ? ' (5期生以降)' : ''}]`;
-            shareParams.append('tab', 'records');
-            shareParams.append('rt', rtSelect.value);
-            if (is5thOnly) shareParams.append('5th', '1');
-        }
-
-        const baseUrl = "https://hinata-talk-cnt.com/";
-        const paramStr = shareParams.toString();
-        const shareUrl = paramStr ? `${baseUrl}?${paramStr}` : baseUrl;
-
-        // Xの投稿文作成（記録タブ時は全体から絵文字が消えるよう置換）
-        let finalText = `${titleText}\n${shareUrl}\n\n#日向坂46メッセージ集計垢\n@hinata_talk_cnt`;
-        if (mode === 'records') {
-            finalText = finalText.replace(EMOJI_RE, '');
-        }
-
-        const encodedText = encodeURIComponent(finalText);
-        window.open(`https://x.com/intent/tweet?text=${encodedText}`, '_blank', 'noopener,noreferrer');
-    });
-}
-
 // --------------------------------------------------
 // モジュール外からのアクセス許可 (Global Expose)
 // --------------------------------------------------
-// HTMLのタグ内（onclick属性など）から直接呼び出している関数は、
+// HTMLのタグ内（onclick属性など）や生成HTMLから直接呼び出している関数は、
 // ES Modulesのスコープ内に閉じ込められてしまうとエラーになるため、
-// 明示的に window オブジェクト（グローバル）に登録してアクセス可能に
-window.openModal = openModal;
-window.closeModal = closeModal;
-window.openMonthlyRankingModal = openMonthlyRankingModal;
-window.openDailyRankingModal = openDailyRankingModal;
-window.selectPeriod = selectPeriod;
-window.shiftModalPeriod = shiftModalPeriod;
-window.updateModalContent = updateModalContent;
+// 明示的に window オブジェクト（グローバル）に登録してアクセス可能にする。
+// ※ openGroupSummaryModal / closeGroupSummaryModal / changeMonthFromModal は views.js 側で登録済み
+function exposeGlobals() {
+    window.openModal = openModal;
+    window.closeModal = closeModal;
+    window.openMonthlyRankingModal = openMonthlyRankingModal;
+    window.openDailyRankingModal = openDailyRankingModal;
+    window.selectPeriod = selectPeriod;
+    window.shiftModalPeriod = shiftModalPeriod;
+    window.updateModalContent = updateModalContent;
+}
 
-document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
-    const overlay = document.getElementById('modalOverlay');
-    if (!overlay || overlay.style.display !== 'block') return;
-    closeModal();
-    if (window.closeGroupSummaryModal) window.closeGroupSummaryModal();
-});
+/**
+ * Escapeキーで、開いているモーダルをすべて閉じる
+ */
+function setupEscapeKey() {
+    document.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        const overlay = document.getElementById('modalOverlay');
+        if (!overlay || overlay.style.display !== 'block') return;
+        closeModal();
+        if (window.closeGroupSummaryModal) window.closeGroupSummaryModal();
+    });
+}
+
+// --------------------------------------------------
+// アプリの実行
+// --------------------------------------------------
+initViewportToggle();
+initShareButton();
+exposeGlobals();
+setupEscapeKey();
+init();

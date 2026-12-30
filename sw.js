@@ -1,10 +1,20 @@
-const CACHE_NAME = 'hinata-dashboard-v2';
+const CACHE_NAME = 'hinata-dashboard-v4';
 const CDN_HOST = 'cdn.jsdelivr.net';
 
 const urlsToCache = [
     './',
     './index.html',
     './style.css',
+    './js/config.js',
+    './js/dateUtils.js',
+    './js/rankUi.js',
+    './js/urlState.js',
+    './js/share.js',
+    './js/viewport.js',
+    './js/groupSummary.js',
+    './js/recordStats.js',
+    './js/recordRenderers.js',
+    './js/periodStats.js',
     './js/store.js',
     './js/calendar.js',
     './js/views.js',
@@ -40,8 +50,13 @@ self.addEventListener('fetch', event => {
     url.searchParams.delete('v');
     const key = url.href;
 
+    // 同一オリジンのJS/JSON等は毎回サーバーに更新確認（変更なしなら304）。
+    // ES Modules は main.js だけが ?v= 付きで読まれるため、他モジュールがHTTPキャッシュに残って
+    // デプロイ直後に新旧が混ざるのを防ぐ。ページ遷移（navigate）のリクエストには触れない。
+    const networkReq = (sameOrigin && req.mode !== 'navigate') ? new Request(req, { cache: 'no-cache' }) : req;
+
     event.respondWith(
-        fetch(req)
+        fetch(networkReq)
             .then(res => {
                 const cacheable = sameOrigin
                     ? res.status === 200 && res.type === 'basic'
