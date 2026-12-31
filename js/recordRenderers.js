@@ -1,8 +1,6 @@
 // ==========================================
 // 「記録」タブ: 記録の種類ごとの行HTML生成
 // ==========================================
-// recordStats.js の計算結果（stats）を受け取り、ランキング表の <tr> 群（文字列）を返す。
-// 新しい記録を追加するときは、RECORD_RENDERERS に1つ関数を足すだけでよい。
 import { state } from './store.js';
 import { applyTopNWithTies, barWidthPct, jsCall, rankRowHtml } from './rankUi.js';
 
@@ -19,10 +17,6 @@ const memberColor = (name) => state.memberMap[name]?.color || '#ccc';
 /** 完了月（集計対象）より後の年月か。yStr/mStr は日付文字列の年・月 */
 const isAfterCompleted = (yStr, mStr, compYM) => (Number(yStr) * 100 + (Number(mStr) - 1)) > compYM;
 
-/**
- * 並び済みリストを順位付きの行HTMLにする。同率は同順位。
- * skip が true を返す行は出力せず、順位の更新も行わない（従来仕様）。
- */
 const rankedRows = (list, getVal, buildRow, skip) => {
     let rank = 1;
     return list.map((r, i) => {
@@ -32,7 +26,6 @@ const rankedRows = (list, getVal, buildRow, skip) => {
     }).join('');
 };
 
-/** 同率を含む上位10位まで抽出し、1位を基準にバー幅を出して行HTMLを作る共通処理 */
 const topNRows = (sortedList, buildRowProps) => {
     const list = applyTopNWithTies(sortedList, r => r.count);
     const maxVal = list.length ? list[0].count : 0;
@@ -47,7 +40,6 @@ const boldLabelWithSub = (text, sub) => `${boldLabel(text)}<div style="${SUB_STY
 // グループ記録
 // ------------------------------------------
 
-/** グループ1日の最高送信数 */
 const renderGroupDailyMax = ({ stats }) => {
     const { statsMap, filteredLogs } = stats;
     const dailyGroupTotal = {};
@@ -65,7 +57,6 @@ const renderGroupDailyMax = ({ stats }) => {
     }));
 };
 
-/** グループ1ヶ月の最高送信数 */
 const renderGroupMonthlyMax = ({ stats }) => {
     const { statsMap, filteredLogs, compYM } = stats;
     const monthlyGroupTotal = {};
@@ -87,7 +78,6 @@ const renderGroupMonthlyMax = ({ stats }) => {
     }));
 };
 
-/** 在籍メンバー全員が送信した日（新しい日付順・順位列なし） */
 const renderGroupAllActive = ({ stats }) => {
     const { statsMap, dateList } = stats;
     const activeDates = [];
@@ -108,7 +98,6 @@ const renderGroupAllActive = ({ stats }) => {
         }
     });
 
-    // "YYYY/MM/DD" はゼロ埋めのため、文字列の降順がそのまま新しい日付順になる
     const list = activeDates.sort((a, b) => (a.title < b.title ? 1 : a.title > b.title ? -1 : 0));
     if (list.length === 0) {
         return `<tr><td colspan="3" style="text-align:center; padding: 20px; color: #888;">達成記録はありません</td></tr>`;
@@ -127,9 +116,8 @@ const renderGroupAllActive = ({ stats }) => {
 // 個別ランキング（日次・月間）
 // ------------------------------------------
 
-/** 日別1位の回数 */
 const renderWins = ({ stats }) => {
-    const { statsMap, filteredLogs } = stats;
+    const { statsMap, filteredLogs, modalPeriod } = stats;
     const dailyWins = {}, byDate = {};
     filteredLogs.forEach(l => {
         if (!statsMap[l.name]) return;
@@ -139,12 +127,11 @@ const renderWins = ({ stats }) => {
         const maxInDay = Math.max(...recs.map(r => r.count));
         if (maxInDay > 0) recs.forEach(r => { if (r.count === maxInDay) dailyWins[r.name] = (dailyWins[r.name] || 0) + 1; });
     });
-    return winsRows(dailyWins);
+    return winsRows(dailyWins, modalPeriod);
 };
 
-/** 月間1位の回数 */
 const renderMonthlyWins = ({ stats }) => {
-    const { statsMap, filteredLogs, compYM } = stats;
+    const { statsMap, filteredLogs, compYM, modalPeriod } = stats;
     const monthlyTotals = {}, monthlyWins = {};
     filteredLogs.forEach(l => {
         if (!statsMap[l.name]) return;
@@ -165,22 +152,20 @@ const renderMonthlyWins = ({ stats }) => {
             recs.forEach(r => { if (r.count === maxInMonth) monthlyWins[r.name] = (monthlyWins[r.name] || 0) + 1; });
         }
     });
-    return winsRows(monthlyWins);
+    return winsRows(monthlyWins, modalPeriod);
 };
 
-/** 「名前 → 回数」の集計を、回数ランキングの行HTMLにする（wins / monthly_wins 共通） */
-const winsRows = (winCounts) => {
+const winsRows = (winCounts, modalPeriod = 'all:all') => {
     const list = Object.entries(winCounts)
         .map(([name, count]) => ({ name, count, color: memberColor(name) }))
         .sort((a, b) => b.count - a.count);
     return topNRows(list, r => ({
         labelHtml: r.name, labelCellStyle: LABEL_STYLE_BOLD,
-        onclick: jsCall('window.openModal', r.name, 'all:all'),
+        onclick: jsCall('window.openModal', r.name, modalPeriod),
         color: r.color, valueText: `${r.count}回`
     }));
 };
 
-/** 1日の最高送信数（個人） */
 const renderDailyMax = ({ stats }) => {
     const { statsMap, filteredLogs } = stats;
     const list = filteredLogs
@@ -196,7 +181,6 @@ const renderDailyMax = ({ stats }) => {
     }));
 };
 
-/** 1ヶ月の最高送信数（個人） */
 const renderMonthlyMax = ({ stats }) => {
     const { statsMap, filteredLogs, compYM } = stats;
     const monthlyData = {};
@@ -220,10 +204,9 @@ const renderMonthlyMax = ({ stats }) => {
 };
 
 // ------------------------------------------
-// 通算・率・連続などの個別統計（statsMap の値で並べる記録）
+// 通算・率・連続などの個別統計
 // ------------------------------------------
 
-// 記録の種類 → statsMap 上の並べ替えキー
 const STAT_KEY_MAP = {
     total: 'total', streak: 'streakMax', average_daily: 'avg', average_monthly: 'avg',
     active_rate: 'rate', high_volume: 'highVolumeDays', perfect_months: 'maxPerfectStreak', top3: 'top3Count'
@@ -234,11 +217,15 @@ const periodSubHtml = (start, end, isUpdating) =>
     `<div style="font-size:10px; color:#888; font-weight:normal; line-height:1.4; margin-top:2px;">${start} -<br>${end}${isUpdating ? UPDATING_BADGE : ''}</div>`;
 
 const renderIndividualStat = ({ type, stats }) => {
-    const { statsMap, compY, compM } = stats;
+    const { statsMap, modalPeriod, latestCompletedMonthStr } = stats;
     const targetKey = STAT_KEY_MAP[type];
 
-    let list = Object.values(statsMap).filter(s =>
-        type === 'streak' ? s.streakMax > 0 : type === 'perfect_months' ? s.maxPerfectStreak > 0 : true);
+    let list = Object.values(statsMap).filter(s => {
+        if (type === 'streak') return s.streakMax > 0;
+        if (type === 'perfect_months') return s.maxPerfectStreak > 0;
+        if (type === 'average_monthly') return s.completedDurationMonths > 0;
+        return true;
+    });
 
     if (type === 'average_daily') {
         list.forEach(s => { s.avg = s.duration > 0 ? s.total / s.duration : 0; });
@@ -265,7 +252,7 @@ const renderIndividualStat = ({ type, stats }) => {
             return periodSubHtml(r.maxStreakStart, r.maxStreakEnd, isUpdating);
         }
         if (type === 'perfect_months' && r.maxPerfectStart && r.maxPerfectEnd) {
-            const isUpdating = (r.maxPerfectEnd === `${compY}年${compM + 1}月` && !r.isGraduated);
+            const isUpdating = (r.maxPerfectEnd === latestCompletedMonthStr && !r.isGraduated);
             return periodSubHtml(r.maxPerfectStart, r.maxPerfectEnd, isUpdating);
         }
         return '';
@@ -277,11 +264,11 @@ const renderIndividualStat = ({ type, stats }) => {
         return rankRowHtml({
             rank,
             labelHtml: `<div style="font-weight:bold; line-height:1.2;">${r.name}</div>${subHtmlOf(r)}`,
-            onclick: jsCall('window.openModal', r.name, 'all:all'),
+            onclick: jsCall('window.openModal', r.name, modalPeriod || 'all:all'),
             widthPct: barWidthPct(val, maxVal), color: r.color,
             valueText: `${valStr}${unit}`, valueStyle: 'width:60px'
         });
-    }, r => r.duration === 0); // 在籍日数0の人は表示しない
+    }, r => r.duration === 0);
 };
 
 // ------------------------------------------
@@ -298,12 +285,6 @@ const RECORD_RENDERERS = {
     monthly_wins: renderMonthlyWins
 };
 
-/**
- * 記録の種類に応じた行HTML（<tr>群）を返す。
- * 一覧にない種類は、statsMap の値で並べる個別統計として扱う。
- * @param {string} type  recordTypeSelector の値
- * @param {Object} stats recordStats.getRecordStats の戻り値
- */
 export const renderRecordRows = (type, stats) => {
     const renderer = Object.hasOwn(RECORD_RENDERERS, type) ? RECORD_RENDERERS[type] : renderIndividualStat;
     return renderer({ type, stats });

@@ -212,6 +212,10 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .checkbox-wrap { display: flex; align-items: center; background: #f9f9f9; border: 1px solid #ddd; padding: 6px 12px; border-radius: 6px; }
 .checkbox-label { font-size: 13px; font-weight: bold; color: #444; display: flex; align-items: center; gap: 6px; cursor: pointer; margin: 0; }
 .checkbox-input { cursor: pointer; margin: 0; }
+.record-period-select { flex: 0 1 170px; min-width: 140px; }
+.checkbox-wrap.is-disabled { opacity: 0.45; cursor: not-allowed; }
+.checkbox-wrap.is-disabled .checkbox-label,
+.checkbox-wrap.is-disabled .checkbox-input { cursor: not-allowed; }
 .record-period-info { width: 100%; text-align: right; font-size: 11px; color: #888; margin-top: 5px; padding-right: 5px; font-weight: bold; letter-spacing: 0.5px; }
 
 /* =========================================

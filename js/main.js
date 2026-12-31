@@ -1,24 +1,17 @@
 import { state, genKanji, formatDateStr } from './store.js';
 import { getPeriodAggregate } from './periodStats.js';
 import { renderCalendarWidget, shiftCal } from './calendar.js';
-import { renderRankingView, renderMemberCatalog, renderRecordPage } from './views.js';
+import { renderRankingView, renderMemberCatalog, renderRecordPage, syncRecord5thGenControl } from './views.js';
 import { openModal, closeModal, openMonthlyRankingModal, openDailyRankingModal, updateModalContent, shiftModalPeriod } from './modal.js';
-import { readUrlParams, syncTabUrl, syncPeriodUrl, syncRecordTypeUrl, syncFifthGenUrl } from './urlState.js';
+import { readUrlParams, syncTabUrl, syncPeriodUrl, syncRecordTypeUrl, syncRecordPeriodUrl, syncFifthGenUrl } from './urlState.js';
 import { initShareButton } from './share.js';
 import { initViewportToggle } from './viewport.js';
 
-// 常に最新のデータを使うため、毎回サーバーに更新確認（条件付きリクエスト）を行う。
-// 変更が無ければ 304 が返り、約2MBのdata.jsonを再ダウンロードしない。
 const fetchJson = url => fetch(url, { cache: 'no-cache' }).then(res => {
     if (!res.ok) throw new Error(`${url}: ${res.status}`);
     return res.json();
 });
 
-/**
- * Chart.js（CDN・defer読み込み）の読み込み完了を待つ。
- * ?mem= の復元は init 中に new Chart まで到達するため、その場合のみ使用する。
- * （タイムアウトしても先へ進む＝従来どおりの挙動）
- */
 const waitForChart = (timeoutMs = 5000) => new Promise(resolve => {
     if (window.Chart) return resolve();
     const started = Date.now();
@@ -30,44 +23,31 @@ const waitForChart = (timeoutMs = 5000) => new Promise(resolve => {
     }, 50);
 });
 
-/**
- * アプリの起動を管理するメイン関数
- * 外部JSONデータの取得、状態の初期化、UIの初回レンダリング
- */
 const init = async () => {
     try {
-        // Promise.all を使い、ログデータとメンバー情報のJSONを並列で取得
         const [logs, addLogs, members] = await Promise.all([
             fetchJson('data.json'), 
             fetchJson('add_data.json').catch(() => []), 
             fetchJson('members.json'),
-            // メンバー詳細モーダル付きURLの復元に備え、Chart.js の読み込みも並行して待つ
             readUrlParams().mem ? waitForChart() : null
         ]);
         
         const processedAddLogs = addLogs.map(l => ({ ...l, additional: true }));
         
         state.allLogs = logs.concat(processedAddLogs); 
-        // add_data.json 由来（additional: true）を除いた、通常の集計対象ログ
         state.baseLogs = state.allLogs.filter(l => !l.additional);
         state.allMembers = members;
         
-        // メンバーデータの初期セットアップ（カラー設定のフォールバックと、高速検索用Mapの作成）
         state.allMembers.forEach(m => {
-            if (!m.color || m.color === "") m.color = "#4b89dc"; // デフォルトカラー
+            if (!m.color || m.color === "") m.color = "#4b89dc";
             state.memberMap[m.name] = m;
         });
         
-        // データ全体を走査し、最古/最新日付やメンバーの在籍期間を算出
         processDataRange();
-        // サイドバーのアーカイブリストやプルダウン等のUIを初期化
         initApp();
-        // 記録タブの初回レンダリング
         renderRecordPage(); 
-        // 各種ボタンのクリックイベント等を登録
         bindEvents();
         
-        // 全ての準備が完了したら、ローディング画面をフェードアウトして非表示
         const mask = document.getElementById('loadingMask');
         if (mask) {
             mask.style.opacity = '0';
@@ -80,14 +60,9 @@ const init = async () => {
     }
 };
 
-/**
- * 読み込んだ全ログデータを走査し、アプリ全体の「開始日」「終了日」や、
- * 各メンバーの実質的な「活動期間（加入日〜卒業日/最終データ日）」を計算する関数
- */
 function processDataRange() {
     let maxTs = 0;
     
-    // 1. 全データから、アプリ全体で扱う日付の最小値(min)と最大値(max)を取得
     state.baseLogs.forEach(l => { 
         const c = Number(l.count) || 0;
         if (l.date && c > 0) { 
@@ -105,7 +80,6 @@ function processDataRange() {
         } 
     });
     
-    // フォールバック：データが1件もない場合は本日をセット
     if (!state.latestValidDateStr) {
         const now = new Date();
         state.latestValidDateStr = formatDateStr(now);
@@ -113,7 +87,6 @@ function processDataRange() {
         if (!state.maxDateObj) state.maxDateObj = now;
     }
 
-    // 2. メンバー個別の「最初の送信日」と「最後の送信日」を特定
     state.allMembers.forEach(m => { m.firstLogDate = null; m.lastLogDate = null; });
     state.baseLogs.forEach(l => { 
         const count = Number(l.count) || 0;
@@ -126,10 +99,7 @@ function processDataRange() {
         }
     });
 
-    // 3. メンバー情報の「加入日/卒業日」と、実際の「ログ初日/終日」を照らし合わせ、
-    // アプリ内で計算に使う【実質的な活動期間 (actualStartDate / actualEndDate)】を確定
     state.allMembers.forEach(m => {
-        // 開始日の決定：JSONのjoinDateを最優先し、なければ初送信日、それもなければアプリ最古日
         if (m.joinDate) {
             m.actualStartDate = new Date(m.joinDate); 
             m.actualStartDate.setHours(0, 0, 0, 0);
@@ -138,10 +108,8 @@ function processDataRange() {
         } else {
             m.actualStartDate = new Date(state.minDateObj);
         }
-        // 万が一、開始日がアプリ最古日より前なら、計算が狂わないよう最古日に丸める
         if (m.actualStartDate < state.minDateObj) m.actualStartDate = new Date(state.minDateObj);
 
-        // 終了日の決定：基本はアプリ最新日。卒業生の場合は卒業日(gradDate)または最終送信日の遅い方をセット
         m.actualEndDate = new Date(state.maxDateObj); 
         m.actualEndDate.setHours(23, 59, 59, 999);
         if (m.gradDate) {
@@ -157,16 +125,10 @@ function processDataRange() {
     });
 }
 
-/**
- * サイドバーの「月別アーカイブ」「期間アーカイブ」のリストDOMを生成し、
- * アプリの初期表示状態（最新のデータ日を選択）をセットする関数
- */
 function initApp() {
     const months = new Set(), years = new Set();
     let grandTotal = 0;
     
-    // 存在する「年月」「年」をSetに集約しつつ、全期間の総件数を計算
-    // 月別（年*100+月）・年別/半期別の合計も、同じ1回の走査でまとめて集計する
     const monthTotals = {}, yearTotals = {};
     state.baseLogs.forEach(l => { 
         const c = Number(l.count) || 0;
@@ -183,8 +145,6 @@ function initApp() {
         if (lm <= 6) yt.tH1 += c; else yt.tH2 += c;
     });
     
-    // 新しい順にソート
-    // "YYYY/MM"（ゼロ埋め）なので文字列比較で新しい順になる
     const sortedMonths = Array.from(months).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
     const sortedYears = Array.from(years).sort().reverse();
 
@@ -196,13 +156,18 @@ function initApp() {
         const li = document.createElement('li'); 
         li.className = 'archive-item';
         li.innerHTML = `<span>${ym.replace('/', '年')}月</span><span class="archive-count">${count.toLocaleString()}件</span>`;
-        // リストクリックで該当月のデータを表示
         li.onclick = () => selectPeriod('month', ym); 
         archiveList.appendChild(li);
     });
 
-    // --- 期間（全期間・年・半期）アーカイブリストの生成 ---
+    // --- 期間アーカイブリスト & 記録タブの期間プルダウン生成 ---
     const periodList = document.getElementById('periodList');
+    const recordPeriodSel = document.getElementById('recordPeriodSelector');
+    if (recordPeriodSel) {
+        recordPeriodSel.innerHTML = '';
+        recordPeriodSel.appendChild(new Option('全期間', 'all'));
+    }
+
     const allLi = document.createElement('li'); 
     allLi.className = 'archive-item';
     allLi.innerHTML = `<span>全期間</span><span class="archive-count">${grandTotal.toLocaleString()}件</span>`;
@@ -211,10 +176,8 @@ function initApp() {
 
     sortedYears.forEach(yStr => {
         const yNum = Number(yStr);
-        // 年間、上半期、下半期のそれぞれの合計件数（上の走査で集計済み）
         const { tY, tH1, tH2 } = yearTotals[yNum] || { tY: 0, tH1: 0, tH2: 0 };
         
-        // リストアイテムをDOMに追加するヘルパー関数
         const addItem = (type, label, count) => {
             const li = document.createElement('li'); 
             li.className = 'archive-item';
@@ -225,6 +188,12 @@ function initApp() {
         addItem('year', '年間', tY); 
         if (tH1 > 0) addItem('h1', '上半期', tH1); 
         if (tH2 > 0) addItem('h2', '下半期', tH2);
+
+        if (recordPeriodSel) {
+            if (tY > 0) recordPeriodSel.appendChild(new Option(`${yStr}年 年間`, yStr));
+            if (tH1 > 0) recordPeriodSel.appendChild(new Option(`${yStr}年 上半期`, `${yStr}-h1`));
+            if (tH2 > 0) recordPeriodSel.appendChild(new Option(`${yStr}年 下半期`, `${yStr}-h2`));
+        }
     });
 
     // --- プルダウン（期別絞り込み）の初期化 ---
@@ -238,9 +207,12 @@ function initApp() {
     genSel2.innerHTML = genHtml;
 
     // --- アプリの初期表示 ---
-    const { tab: tabParam, t: tParam, v: vParam, mem: memParam, gen: genParam, rt: rtParam, fifth: fifthParam } = readUrlParams();
+    const {
+        tab: tabParam, t: tParam, v: vParam,
+        mem: memParam, gen: genParam,
+        rt: rtParam, rp: rpParam, fifth: fifthParam
+    } = readUrlParams();
 
-    // 1. まずデフォルトの集計期間をセット（ここで一旦データタブとして初期化されます）
     if (tParam && vParam) {
         selectPeriod(tParam, vParam);
     } else if (state.latestValidDateStr) {
@@ -249,26 +221,28 @@ function initApp() {
         selectPeriod('month', sortedMonths[0]);
     }
 
-    // 2. URLの指示に合わせて、メンバーや記録のタブ・状態を復元して上書き
     if (tabParam === 'members') {
+        if (!memParam && genParam) document.getElementById('genSelector2').value = genParam;
         setAppMode('members');
         if (memParam && state.memberMap[memParam]) {
-            // モーダル（詳細画面）を開いた状態で復元
             openModal(memParam, vParam || 'all:all');
-        } else {
-            // 期生の絞り込み状態を復元
-            if (genParam) document.getElementById('genSelector2').value = genParam;
         }
     } else if (tabParam === 'records') {
-        setAppMode('records');
-        if (rtParam) document.getElementById('recordTypeSelector').value = rtParam;
+        const rtSel = document.getElementById('recordTypeSelector');
+        if (rtParam && rtSel && Array.from(rtSel.options).some(o => o.value === rtParam)) {
+            rtSel.value = rtParam;
+        }
+        if (rpParam && recordPeriodSel && Array.from(recordPeriodSel.options).some(o => o.value === rpParam)) {
+            recordPeriodSel.value = rpParam;
+        }
         if (fifthParam === '1') {
             const cb = document.getElementById('recordSince5thGen');
             if (cb) cb.checked = true;
         }
+        syncRecord5thGenControl(recordPeriodSel?.value || 'all');
+        setAppMode('records');
     }
 
-    // メンバータブのアイコン一覧も初期描画
     renderMemberCatalog();
 
     const latestDateDisplay = document.getElementById('latestDateDisplay');
@@ -276,9 +250,7 @@ function initApp() {
         latestDateDisplay.innerText = formatDateStr(state.maxDateObj);
     }
 
-    // ▼カスタム期間カレンダーの最大値（最新データ日）を自動セット
     if (state.latestValidDateStr) {
-        // "YYYY/MM/DD" をカレンダー入力用の "YYYY-MM-DD" に変換
         const maxDateStr = state.latestValidDateStr.replace(/\//g, '-');
         const startInput = document.getElementById('customStartDate');
         const endInput = document.getElementById('customEndDate');
@@ -287,15 +259,9 @@ function initApp() {
     }
 }
 
-/**
- * ユーザーがサイドバーやカレンダーから集計期間を選択した際に呼ばれる関数
- * @param {string} type - 期間の種類（'day', 'month', 'year', 'h1', 'h2', 'all'）
- * @param {string} value - 期間の値（例: '2024/01/05', '2024/01', '2024'）
- */
 export function selectPeriod(type, value) {
     state.currentFilter = { type, value };
     
-    // 日次・月次が選ばれた場合は、カレンダーの表示月も連動
     if (type === 'day' || type === 'month') { 
         const p = value.split('/').map(Number); 
         state.calYear = p[0]; 
@@ -307,36 +273,25 @@ export function selectPeriod(type, value) {
         state.calYear = parseInt(parts[0], 10);
         state.calMonth = parseInt(parts[1], 10) - 1;
 
-        // リンクから飛んできた時に入力欄にも日付を入れておく
         const startInput = document.getElementById('customStartDate');
         const endInput = document.getElementById('customEndDate');
         if (startInput && startStr) startInput.value = startStr.replace(/\//g, '-');
         if (endInput && endStr) endInput.value = endStr.replace(/\//g, '-');
     }
     
-    // モバイルでサイドバーが開いている場合は閉じる処理
     const sidebar = document.getElementById('sidebar');
     if (sidebar && sidebar.classList.contains('open')) closeSidebar();
     
-    // 期間を変更した際は自動的に「データタブ」に切り替え
     setAppMode('analytics');
     
-    // requestAnimationFrame を使うことで、ブラウザの描画サイクルに合わせて処理を実行し、
-    // 重いレンダリング処理によるUIのフリーズ（カクつき）を軽減
     requestAnimationFrame(() => { 
         updateDashboard(); 
         window.scrollTo({ top: 0, behavior: 'smooth' }); 
     });
 
-    // URLを現在の表示に合わせて自動更新する
-    // ページ遷移なしでURLバーの表示だけを書き換える
     syncPeriodUrl(type, value);
 }
 
-/**
- * 画面のタブ（データ / メンバー / 記録）を切り替える関数
- * @param {string} m - モード名 ('analytics', 'members', 'records')
- */
 function setAppMode(m) {
     state.currentAppMode = m; 
     
@@ -350,25 +305,17 @@ function setAppMode(m) {
     document.getElementById('viewMembers').classList.toggle('active', m === 'members');
     document.getElementById('viewRecords').classList.toggle('active', m === 'records'); 
 
-    // 現在のタブに必要な情報だけでクリーンなURLを再構築する
     syncTabUrl(m);
 }
 
-/**
- * 選択された期間（state.currentFilter）に基づいて、
- * 上部の4つの統計ボックスと、メインエリアのランキングを更新する関数
- */
 function updateDashboard() {
-    // 現在のフィルターに合致するログの集計（ランキング表と共有。データが存在する日数は activeDayCount）
     const { total, activeDayCount, totals: memTotal } = getPeriodAggregate();
 
-    // 「最多送信メンバー（TOP MEMBER）」を算出
     let maxCount = 0, topMembers = [];
     for (let m in memTotal) { 
         if (memTotal[m] > maxCount) maxCount = memTotal[m]; 
     }
     if (maxCount > 0) { 
-        // 同率1位が複数人いる場合を考慮
         for (let m in memTotal) { 
             if (memTotal[m] === maxCount) topMembers.push(m); 
         } 
@@ -377,27 +324,23 @@ function updateDashboard() {
     const topMemEl = document.getElementById('valStat2');
     if (topMembers.length > 0) {
         topMemEl.innerText = topMembers.length === 1 ? topMembers[0] : topMembers.join(" ");
-        // 複数人の場合は文字サイズを小さくするCSSクラスを付与
         topMemEl.classList.toggle('multi', topMembers.length > 1);
-        topMemEl.setAttribute('title', topMembers.join(" ")); // ホバー時に全員の名前を表示
+        topMemEl.setAttribute('title', topMembers.join(" "));
     } else { 
         topMemEl.innerText = "-"; 
         topMemEl.classList.remove('multi'); 
     }
 
-    // 表示用のタイトルテキストを生成
     let titleText = state.currentFilter.value;
     if (state.currentFilter.type === 'all') titleText = "全期間";
     else if (state.currentFilter.type === 'year') titleText = `${state.currentFilter.value}年 年間`;
     else if (state.currentFilter.type === 'h1') titleText = `${state.currentFilter.value}年 上半期`;
     else if (state.currentFilter.type === 'h2') titleText = `${state.currentFilter.value}年 下半期`;
     else if (state.currentFilter.type === 'custom') {
-        // ここで「_」で区切られた文字を分割して「 ～ 」で結び直します
         const [startStr, endStr] = state.currentFilter.value.split('_');
         titleText = `${startStr} ～ ${endStr}`;
     }
     
-    // 統計ボックスに数値を反映
     document.getElementById('pageTitle').innerText = titleText;
     document.getElementById('valStat1').innerText = total.toLocaleString();
     document.getElementById('valStat3').innerText = `${activeDayCount}日`;
@@ -406,16 +349,12 @@ function updateDashboard() {
     const subStat2 = document.getElementById('subStat2');
     if (subStat2) subStat2.innerText = `${maxCount.toLocaleString()}件`;
 
-    // 日次モードの場合、不要なボックス（集計日数など）をCSSで隠すためのクラスを切り替え
     const statsRowEl = document.getElementById('topStatsRow');
     if (statsRowEl) {
         statsRowEl.classList.toggle('daily-mode', state.currentFilter.type === 'day');
         document.querySelector('.stat-box.blue .stat-sub').innerText = state.currentFilter.type === 'day' ? '合計' : '期間合計';
     }
 
-// --------------------------------------------------
-    // メインビュー上部の「◀ 期間 ▶」ボタンの有効/無効制御
-    // --------------------------------------------------
     const btnPrev = document.getElementById('btnPrevPeriod');
     const btnNext = document.getElementById('btnNextPeriod');
     btnPrev.disabled = false; 
@@ -424,8 +363,7 @@ function updateDashboard() {
     if (state.currentFilter.type === 'custom') {
         btnPrev.disabled = true;
         btnNext.disabled = true;
-    }
-    else if (state.currentFilter.type === 'month') {
+    } else if (state.currentFilter.type === 'month') {
         const [y, mo] = state.currentFilter.value.split('/').map(Number);
         if (new Date(y, mo - 1, 0) < state.minDateObj) btnPrev.disabled = true;
         if (new Date(y, mo, 1) > state.maxDateObj) btnNext.disabled = true;
@@ -434,26 +372,20 @@ function updateDashboard() {
         if (new Date(y, mo - 1, dd - 1) < state.minDateObj) btnPrev.disabled = true;
         if (new Date(y, mo - 1, dd + 1) > state.maxDateObj) btnNext.disabled = true;
     } else if (['year', 'h1', 'h2'].includes(state.currentFilter.type)) {
-         const y = Number(state.currentFilter.value);
-         if ((state.currentFilter.type === 'h1' ? new Date(y - 1, 5, 30) : new Date(y - 1, 11, 31)) < state.minDateObj) btnPrev.disabled = true;
-         if ((state.currentFilter.type === 'h2' ? new Date(y + 1, 6, 1) : new Date(y + 1, 0, 1)) > state.maxDateObj) btnNext.disabled = true;
+        const y = Number(state.currentFilter.value);
+        if ((state.currentFilter.type === 'h1' ? new Date(y - 1, 5, 30) : new Date(y - 1, 11, 31)) < state.minDateObj) btnPrev.disabled = true;
+        if ((state.currentFilter.type === 'h2' ? new Date(y + 1, 6, 1) : new Date(y + 1, 0, 1)) > state.maxDateObj) btnNext.disabled = true;
     }
 
-    // カレンダーとランキング表を再描画
     renderCalendarWidget(); 
     renderRankingView();
 }
 
-/**
- * HTML上の各種ボタンとJavaScriptの関数を紐づける（イベントリスナー登録）関数
- */
 function bindEvents() {
-    // タブ切り替え
     document.getElementById('navAnalytics').onclick = () => setAppMode('analytics');
     document.getElementById('navMembers').onclick = () => setAppMode('members');
     document.getElementById('navRecords').onclick = () => setAppMode('records'); 
     
-    // カレンダー操作
     document.getElementById('btnPrevMonth').onclick = () => shiftCal(-1);
     document.getElementById('btnNextMonth').onclick = () => shiftCal(1);
     document.getElementById('btnLatest').onclick = () => { 
@@ -461,15 +393,13 @@ function bindEvents() {
         else alert("データがありません"); 
     };
     
-    // 期間操作
     document.getElementById('btnPrevPeriod').onclick = () => shiftPeriod(-1);
     document.getElementById('btnNextPeriod').onclick = () => shiftPeriod(1);
     
-    // カスタム期間集計ボタン
     const btnCustomPeriod = document.getElementById('btnCustomPeriod');
     if (btnCustomPeriod) {
         btnCustomPeriod.onclick = () => {
-            const startVal = document.getElementById('customStartDate').value; // "YYYY-MM-DD"形式
+            const startVal = document.getElementById('customStartDate').value;
             const endVal = document.getElementById('customEndDate').value;
             
             if (!startVal || !endVal) {
@@ -481,51 +411,47 @@ function bindEvents() {
                 return;
             }
             
-            // "YYYY-MM-DD" を "YYYY/MM/DD" に変換
             const startStr = startVal.replace(/-/g, '/');
             const endStr = endVal.replace(/-/g, '/');
-            
-            // "2024/01/01_2024/01/31" のような形式でフィルターに渡す
             selectPeriod('custom', `${startStr}_${endStr}`);
         };
     }
     
-    // モーダル操作
     document.getElementById('btnModalPrev').onclick = () => switchModalMember(-1);
     document.getElementById('btnModalNext').onclick = () => switchModalMember(1);
-    document.getElementById('modalOverlay').onclick = closeModal; // 黒背景クリックで閉じる
+    document.getElementById('modalOverlay').onclick = closeModal;
     document.getElementById('modalPeriodSelector').onchange = updateModalContent;
 
     const addDataChk = document.getElementById('modalIncludeAddData');
     if (addDataChk) addDataChk.onchange = updateModalContent;
     
-    // プルダウン変更
     document.getElementById('genSelector').onchange = renderRankingView;
     document.getElementById('genSelector2').onchange = renderMemberCatalog;
     document.getElementById('recordTypeSelector').onchange = () => {
         renderRecordPage();
-        // プルダウン切り替え時にURLの rt パラメータを更新する
         syncRecordTypeUrl(document.getElementById('recordTypeSelector').value);
     };
 
-    // 5期生比較チェックボックスのイベントリスナー
+    const recordPeriodSelector = document.getElementById('recordPeriodSelector');
+    if (recordPeriodSelector) {
+        recordPeriodSelector.onchange = () => {
+            renderRecordPage();
+            syncRecordPeriodUrl(recordPeriodSelector.value);
+        };
+    }
+
     const recordSince5thGen = document.getElementById('recordSince5thGen');
     if (recordSince5thGen) recordSince5thGen.onchange = () => {
         renderRecordPage();
-        // チェックボックス切り替え時にもURLを更新する
         syncFifthGenUrl(recordSince5thGen.checked);
     };
 
-    // カレンダーの日付マス（.cal-day）クリック時のイベント委譲
-    // （マスごとにイベントを登録するのではなく、親要素で一括キャッチすることで軽量化）
     document.getElementById('miniCalendar').addEventListener('click', (e) => {
         const target = e.target.closest('.cal-day');
-        // 空白マスやデータがないマスは無視
         if (!target || target.classList.contains('empty') || target.classList.contains('disabled')) return;
         if (target.dataset.date) selectPeriod('day', target.dataset.date);
     });
 
-    // モバイル用ハンバーガーメニューの挙動
     const hamburgerBtn = document.getElementById('hamburgerBtn'), 
           sidebar = document.getElementById('sidebar'), 
           sidebarOverlay = document.getElementById('sidebarOverlay'), 
@@ -538,27 +464,20 @@ function bindEvents() {
             document.body.classList.add('no-scroll'); 
         };
     }
-    const closeSidebarFn = closeSidebar;
-    if (closeSidebarBtn) closeSidebarBtn.onclick = closeSidebarFn;
-    if (sidebarOverlay) sidebarOverlay.onclick = closeSidebarFn;
+    if (closeSidebarBtn) closeSidebarBtn.onclick = closeSidebar;
+    if (sidebarOverlay) sidebarOverlay.onclick = closeSidebar;
 }
 
-/**
- * 期間ナビゲーション（◀ / ▶）が押された際に、表示期間を前後にシフトする関数
- * @param {number} offset - 移動量（1 または -1）
- */
 function shiftPeriod(offset) {
-    if (state.currentFilter.type === 'all') return; // 全期間の場合はシフトできない
+    if (state.currentFilter.type === 'all') return;
     
     const { type, value } = state.currentFilter;
     
     if (type === 'month') {
         let [y, m] = value.split('/').map(Number); 
         m += offset;
-        // 年跨ぎの処理
         if (m > 12) { m = 1; y++; } 
         if (m < 1) { m = 12; y--; }
-        // データの存在しない過去・未来へは移動させない
         if (new Date(y, m, 0) < state.minDateObj || new Date(y, m - 1, 1) > state.maxDateObj) return;
         selectPeriod('month', `${y}/${String(m).padStart(2, '0')}`);
         
@@ -569,18 +488,15 @@ function shiftPeriod(offset) {
         selectPeriod('day', formatDateStr(d));
         
     } else if (['year', 'h1', 'h2'].includes(type)) {
-         let y = Number(value) + offset, pStart, pEnd;
-         if (type === 'h1') { pStart = new Date(y, 0, 1); pEnd = new Date(y, 5, 30); } 
-         else if (type === 'h2') { pStart = new Date(y, 6, 1); pEnd = new Date(y, 11, 31); } 
-         else { pStart = new Date(y, 0, 1); pEnd = new Date(y, 11, 31); }
-         if (pEnd < state.minDateObj || pStart > state.maxDateObj) return;
-         selectPeriod(type, y.toString());
+        let y = Number(value) + offset, pStart, pEnd;
+        if (type === 'h1') { pStart = new Date(y, 0, 1); pEnd = new Date(y, 5, 30); } 
+        else if (type === 'h2') { pStart = new Date(y, 6, 1); pEnd = new Date(y, 11, 31); } 
+        else { pStart = new Date(y, 0, 1); pEnd = new Date(y, 11, 31); }
+        if (pEnd < state.minDateObj || pStart > state.maxDateObj) return;
+        selectPeriod(type, y.toString());
     }
 }
 
-/**
- * モバイル用サイドバーとオーバーレイを閉じ、背景スクロールのロックを解除する
- */
 function closeSidebar() {
     const sidebar = document.getElementById('sidebar');
     const sidebarOverlay = document.getElementById('sidebarOverlay');
@@ -589,12 +505,7 @@ function closeSidebar() {
     document.body.classList.remove('no-scroll');
 }
 
-/**
- * メンバー詳細モーダルで、「前のメンバー / 次のメンバー」ボタンを押した際の関数
- * @param {number} offset - 移動量（1 または -1）
- */
 function switchModalMember(offset) {
-    // 現在のタブが「記録」や「データ」ならランキング順を、「メンバー」なら期生順（カタログ順）を参照
     const targetList = state.currentAppMode === 'analytics' || state.currentAppMode === 'records' ? state.rankingList : state.catalogList;
     if (!targetList || targetList.length === 0) return;
     
@@ -602,21 +513,12 @@ function switchModalMember(offset) {
     if (currentIndex === -1) return;
     
     let newIndex = currentIndex + offset;
-    // リストの端に到達したらループ
     if (newIndex < 0) newIndex = targetList.length - 1;
     if (newIndex >= targetList.length) newIndex = 0;
     
-    // 新しいメンバーでモーダルを開き直す（選択期間はそのまま維持）
     openModal(targetList[newIndex], document.getElementById('modalPeriodSelector').value);
 }
 
-// --------------------------------------------------
-// モジュール外からのアクセス許可 (Global Expose)
-// --------------------------------------------------
-// HTMLのタグ内（onclick属性など）や生成HTMLから直接呼び出している関数は、
-// ES Modulesのスコープ内に閉じ込められてしまうとエラーになるため、
-// 明示的に window オブジェクト（グローバル）に登録してアクセス可能にする。
-// ※ openGroupSummaryModal / closeGroupSummaryModal / changeMonthFromModal は views.js 側で登録済み
 function exposeGlobals() {
     window.openModal = openModal;
     window.closeModal = closeModal;
@@ -627,9 +529,6 @@ function exposeGlobals() {
     window.updateModalContent = updateModalContent;
 }
 
-/**
- * Escapeキーで、開いているモーダルをすべて閉じる
- */
 function setupEscapeKey() {
     document.addEventListener('keydown', (e) => {
         if (e.key !== 'Escape') return;
@@ -640,9 +539,6 @@ function setupEscapeKey() {
     });
 }
 
-// --------------------------------------------------
-// アプリの実行
-// --------------------------------------------------
 initViewportToggle();
 initShareButton();
 exposeGlobals();

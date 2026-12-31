@@ -248,8 +248,12 @@
                             <option value="group_all_active">🌈 全員送信達成日</option>
                         </optgroup>
                     </select>
+
+                    <select id="recordPeriodSelector" class="record-select record-period-select" aria-label="集計期間">
+                        <option value="all">全期間</option>
+                    </select>
                     
-                    <div class="checkbox-wrap">
+                    <div class="checkbox-wrap" id="recordSince5thGenWrap">
                         <label class="checkbox-label">
                             <input type="checkbox" id="recordSince5thGen" class="checkbox-input" />
                             五期生開始以降で比較

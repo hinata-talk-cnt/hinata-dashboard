@@ -1,17 +1,12 @@
 // ==========================================
-// 「記録」タブ: 統計の計算（結果は5期生以降の切替ごとにメモ化）
+// 「記録」タブ: 統計の計算（期間 × 5期生以降の切替ごとにメモ化）
 // ==========================================
-// views.js の renderRecordPage から「重い集計」だけを分離したもの。DOMには一切触れない。
-// 集計の流れ:
-//   1) 対象ログの抽出と、メンバーごとの器（statsMap）の用意
-//   2) ログの積み上げ（合計・活動日数・高ボリューム日・完了月合計）
-//   3) 日ごとの上位3位カウント
-//   4) パーフェクト月間（連続・最長）
-//   5) 在籍日数（アクティブ率の分母）・連続記録・完了月数
-//   6) 表示用の対象期間テキスト
 import { state } from './store.js';
 import { assignRanks } from './rankUi.js';
-import { buildDateList, dateStrToKey, dateToKey, getCompletedMonthBoundary, pad2 } from './dateUtils.js';
+import {
+    buildDateList, dateStrToKey, dateToKey,
+    getCompletedMonthBoundary, getPeriodRange, pad2
+} from './dateUtils.js';
 import {
     FIFTH_GEN, HIGH_VOLUME_THRESHOLD, DEFAULT_RECORD_START_STR,
     SPECIAL_DAY_TIME, isSpecialDayKey, isSpecialDayStr
@@ -20,39 +15,82 @@ import {
 const ONE_DAY = 24 * 60 * 60 * 1000;
 
 // ------------------------------------------
-// 1) 対象ログとメンバーごとの器
+// 期間キー（'all' | '2026' | '2026-h1' | '2026-h2'）の解釈
 // ------------------------------------------
 
-/** 集計の開始日（0時）。「5期生以降」なら5期生の最も早い加入日 */
-const resolveBaseMinDate = (isSince5thGen) => {
-    let base = state.minDateObj;
-    if (isSince5thGen) {
-        const gen5Members = state.allMembers.filter(m => String(m.gen) === FIFTH_GEN);
-        base = gen5Members.length > 0
-            ? new Date(Math.min(...gen5Members.map(m => m.actualStartDate.getTime())))
-            : new Date(DEFAULT_RECORD_START_STR);
+export const parseRecordPeriod = (rp) => {
+    if (!rp || rp === 'all') {
+        return { key: 'all', type: 'all', value: 'all', modalPeriod: 'all:all', label: '全期間' };
     }
+    const m = /^(\d{4})(?:-(h1|h2))?$/.exec(String(rp));
+    if (!m) {
+        return { key: 'all', type: 'all', value: 'all', modalPeriod: 'all:all', label: '全期間' };
+    }
+    const [, y, half] = m;
+    if (half === 'h1') return { key: `${y}-h1`, type: 'h1', value: y, modalPeriod: `h1:${y}`, label: `${y}年 上半期` };
+    if (half === 'h2') return { key: `${y}-h2`, type: 'h2', value: y, modalPeriod: `h2:${y}`, label: `${y}年 下半期` };
+    return { key: y, type: 'year', value: y, modalPeriod: `year:${y}`, label: `${y}年 年間` };
+};
+
+/** 5期生の最も早い加入日（0時正規化） */
+const resolveGen5StartDate = () => {
+    const gen5Members = state.allMembers.filter(m => String(m.gen) === FIFTH_GEN);
+    const base = gen5Members.length > 0
+        ? new Date(Math.min(...gen5Members.map(m => m.actualStartDate.getTime())))
+        : new Date(DEFAULT_RECORD_START_STR);
     return new Date(base.getFullYear(), base.getMonth(), base.getDate());
 };
 
-/** 集計開始日以降の通常ログ（additional 除外）。日付は数値キーで比較しDate生成を避ける */
-const collectLogs = (baseMin) => {
-    const baseKey = dateToKey(baseMin);
-    return state.baseLogs.filter(l => dateStrToKey(l.date) >= baseKey);
+/** 指定期間の実データ上の開始日(0時)〜終了日(23:59:59.999) */
+const resolvePeriodBounds = (periodInfo) => {
+    const dataMin = new Date(state.minDateObj.getFullYear(), state.minDateObj.getMonth(), state.minDateObj.getDate());
+    const dataMax = new Date(state.maxDateObj.getFullYear(), state.maxDateObj.getMonth(), state.maxDateObj.getDate(), 23, 59, 59, 999);
+
+    const range = getPeriodRange({ type: periodInfo.type, value: periodInfo.value });
+    if (!range || range.invalid) {
+        return { periodMin: dataMin, periodMax: dataMax };
+    }
+
+    const periodMin = range.start > dataMin
+        ? new Date(range.start.getFullYear(), range.start.getMonth(), range.start.getDate())
+        : dataMin;
+    const periodMax = range.end < dataMax ? range.end : dataMax;
+    return { periodMin, periodMax };
 };
 
-/** 集計開始日より前に卒業したメンバーを除き、メンバーごとの集計用オブジェクトを作る */
-const initStatsMap = (baseMin) => {
+/** 指定期間で「五期生開始以降で比較」チェックボックスが意味を持つか */
+export const canCompareSince5thGen = (periodKey = 'all') => {
+    if (!state.minDateObj || !state.maxDateObj) return true;
+    const { periodMin, periodMax } = resolvePeriodBounds(parseRecordPeriod(periodKey));
+    const gen5Start = resolveGen5StartDate();
+    return periodMin < gen5Start && gen5Start <= periodMax;
+};
+
+// ------------------------------------------
+// 1) 対象ログとメンバーごとの器
+// ------------------------------------------
+
+const collectLogs = (baseMin, baseMax) => {
+    const minKey = dateToKey(baseMin);
+    const maxKey = dateToKey(baseMax);
+    return state.baseLogs.filter(l => {
+        const k = dateStrToKey(l.date);
+        return k >= minKey && k <= maxKey;
+    });
+};
+
+const initStatsMap = (baseMin, baseMax) => {
     const statsMap = {};
     state.allMembers.forEach(m => {
-        if (m.actualEndDate < baseMin) return;
+        if (m.actualEndDate < baseMin || m.actualStartDate > baseMax) return;
+        const clampedEnd = m.actualEndDate < baseMax ? m.actualEndDate : baseMax;
         statsMap[m.name] = {
             name: m.name, color: m.color || '#ccc',
             total: 0, activeDays: 0, streakMax: 0, currentStreak: 0, highVolumeDays: 0, perfectMonthCount: 0, top3Count: 0,
             completedTotal: 0,
             streakStart: null, streakEnd: null, maxStreakStart: null, maxStreakEnd: null,
             currentPerfectStreak: 0, maxPerfectStreak: 0, perfectStreakStart: null, maxPerfectStart: null, maxPerfectEnd: null,
-            actualStartDate: m.actualStartDate, endDate: m.actualEndDate,
+            actualStartDate: m.actualStartDate, endDate: clampedEnd,
             firstLogDate: m.firstLogDate,
             isGraduated: !!m.gradDate, logs: {}
         };
@@ -64,10 +102,6 @@ const initStatsMap = (baseMin) => {
 // 2) ログの積み上げ
 // ------------------------------------------
 
-/**
- * 合計・活動日数・高ボリューム日・完了月合計を積み上げる。
- * @returns {Object} メンバー名 → 「1件以上送信した日」の日付キー集合（パーフェクト月間判定用）
- */
 const accumulateLogs = (statsMap, filteredLogs, compYM) => {
     const safeLogsMap = {};
     filteredLogs.forEach(l => {
@@ -100,7 +134,6 @@ const accumulateLogs = (statsMap, filteredLogs, compYM) => {
 // ------------------------------------------
 
 const countTop3 = (statsMap, dateList) => {
-    // 在籍判定の対象（statsMap に存在するメンバーを allMembers の順で）
     const members = state.allMembers.filter(m => statsMap[m.name]);
 
     dateList.forEach(({ str, date }) => {
@@ -113,7 +146,6 @@ const countTop3 = (statsMap, dateList) => {
         });
         dailyRank.sort((a, b) => b.count - a.count);
 
-        // 同率は同順位。3位以内ならカウント
         const ranks = assignRanks(dailyRank);
         dailyRank.forEach((r, idx) => {
             if (ranks[idx] <= 3) statsMap[r.name].top3Count++;
@@ -144,7 +176,6 @@ const countPerfectMonths = (statsMap, safeLogsMap, baseMin, boundary) => {
             const calcEnd = new Date(s.endDate.getFullYear(), s.endDate.getMonth(), s.endDate.getDate());
             calcEnd.setHours(23, 59, 59, 999);
 
-            // その月を丸ごと在籍していなければ対象外（連続もここで途切れる）
             if (!(calcStart <= monthStart && calcEnd >= monthEnd)) {
                 s.currentPerfectStreak = 0;
                 return;
@@ -154,7 +185,6 @@ const countPerfectMonths = (statsMap, safeLogsMap, baseMin, boundary) => {
             const memberLogSet = safeLogsMap[m.name] || new Set();
             for (let d = 1; d <= daysInMonth; d++) {
                 const checkKey = currY * 10000 + (currM + 1) * 100 + d;
-                // 特例日は0件でもパーフェクトを剥奪しない
                 if (!memberLogSet.has(checkKey) && !isSpecialDayKey(checkKey)) {
                     isPerfect = false; break;
                 }
@@ -181,7 +211,7 @@ const countPerfectMonths = (statsMap, safeLogsMap, baseMin, boundary) => {
 // 5) 在籍日数・連続記録・完了月数
 // ------------------------------------------
 
-const computeDurationAndStreaks = (statsMap, baseMin, dateList, boundary) => {
+const computeDurationAndStreaks = (statsMap, baseMin, baseMax, dateList, boundary) => {
     const { year: compY, month0: compM, ym0: compYM } = boundary;
 
     state.allMembers.forEach(m => {
@@ -192,9 +222,9 @@ const computeDurationAndStreaks = (statsMap, baseMin, dateList, boundary) => {
         const stTime = new Date(calcStart.getFullYear(), calcStart.getMonth(), calcStart.getDate()).getTime();
         const edTime = new Date(s.endDate.getFullYear(), s.endDate.getMonth(), s.endDate.getDate()).getTime();
 
-        s.duration = (calcStart > state.maxDateObj || edTime - stTime <= 0) ? 0 : Math.round((edTime - stTime) / ONE_DAY) + 1;
+        s.duration = (calcStart > baseMax || edTime < stTime) ? 0 : Math.round((edTime - stTime) / ONE_DAY) + 1;
 
-        // アクティブ率の特例補正（特例日を分母から除外）
+        // アクティブ率の特例補正（選択期間かつ在籍期間に特例日が含まれる場合のみ分母から除外）
         if (stTime <= SPECIAL_DAY_TIME && SPECIAL_DAY_TIME <= edTime && s.duration > 0) {
             s.duration -= 1;
         }
@@ -218,9 +248,8 @@ const computeDurationAndStreaks = (statsMap, baseMin, dateList, boundary) => {
                     s.streakMax = tempStreak; s.maxStreakStart = streakStart; s.maxStreakEnd = str;
                 }
             } else {
-                // 特例日は0件でも連続記録をリセットせず、そのまま維持する（+1はしない）
                 if (isSpecialDayStr(str) && tempStreak > 0) {
-                    // 何もしない（カウントを維持したまま翌日へ持ち越し）
+                    // 特例日はカウントを維持したまま翌日へ持ち越し
                 } else {
                     tempStreak = 0; streakStart = null;
                 }
@@ -233,12 +262,16 @@ const computeDurationAndStreaks = (statsMap, baseMin, dateList, boundary) => {
 // 6) 表示用の対象期間テキスト
 // ------------------------------------------
 
-const buildPeriodText = (baseMin, boundary) => {
-    const { year: compY, month0: compM, isEndOfMonth } = boundary;
+const buildPeriodText = (baseMin, baseMax, boundary) => {
+    const { year: compY, month0: compM, ym0: compYM, isEndOfMonth } = boundary;
     const sY = baseMin.getFullYear(), sM = baseMin.getMonth() + 1, sD = pad2(baseMin.getDate());
-    const eY = state.maxDateObj.getFullYear(), eM = state.maxDateObj.getMonth() + 1, eD = pad2(state.maxDateObj.getDate());
+    const eY = baseMax.getFullYear(), eM = baseMax.getMonth() + 1, eD = pad2(baseMax.getDate());
+    const startYM = sY * 100 + (sM - 1);
+
     return {
-        monthly: `📅 対象期間: ${sY}年${sM}月 ～ ${compY}年${compM + 1}月${!isEndOfMonth ? ` (※当月は除外)` : ''}`,
+        monthly: compYM < startYM
+            ? `📅 対象期間: 完了月なし (※当月は除外)`
+            : `📅 対象期間: ${sY}年${sM}月 ～ ${compY}年${compM + 1}月${!isEndOfMonth ? ` (※当月は除外)` : ''}`,
         daily: `📅 対象期間: ${sY}/${pad2(sM)}/${sD} ～ ${eY}/${pad2(eM)}/${eD}`
     };
 };
@@ -247,37 +280,56 @@ const buildPeriodText = (baseMin, boundary) => {
 // 公開API
 // ------------------------------------------
 
-/** 統計を一から計算する（キャッシュなし） */
-export const buildRecordStats = (isSince5thGen) => {
-    const baseMin = resolveBaseMinDate(isSince5thGen);
-    const boundary = getCompletedMonthBoundary(state.maxDateObj);
+export const buildRecordStats = (isSince5thGen, periodKey = 'all') => {
+    const periodInfo = parseRecordPeriod(periodKey);
+    const { periodMin, periodMax } = resolvePeriodBounds(periodInfo);
 
-    const filteredLogs = collectLogs(baseMin);
-    const statsMap = initStatsMap(baseMin);
+    const gen5Start = resolveGen5StartDate();
+    const effective5th = !!(isSince5thGen && periodMin < gen5Start && gen5Start <= periodMax);
+    const baseMin = effective5th ? gen5Start : periodMin;
+    const baseMax = periodMax;
+
+    const boundary = getCompletedMonthBoundary(baseMax);
+    const latestBoundary = getCompletedMonthBoundary(state.maxDateObj);
+
+    const filteredLogs = collectLogs(baseMin, baseMax);
+    const statsMap = initStatsMap(baseMin, baseMax);
     const safeLogsMap = accumulateLogs(statsMap, filteredLogs, boundary.ym0);
 
-    const dateList = buildDateList(baseMin, state.maxDateObj);
+    const dateList = buildDateList(baseMin, baseMax);
 
     countTop3(statsMap, dateList);
     countPerfectMonths(statsMap, safeLogsMap, baseMin, boundary);
-    computeDurationAndStreaks(statsMap, baseMin, dateList, boundary);
+    computeDurationAndStreaks(statsMap, baseMin, baseMax, dateList, boundary);
 
     return {
-        isSince5thGen,
+        isSince5thGen: effective5th,
+        periodKey: periodInfo.key,
+        periodLabel: periodInfo.label,
+        modalPeriod: periodInfo.modalPeriod,
+        includesSpecialDay: baseMin.getTime() <= SPECIAL_DAY_TIME && SPECIAL_DAY_TIME <= baseMax.getTime(),
+        latestCompletedMonthStr: `${latestBoundary.year}年${latestBoundary.month0 + 1}月`,
         statsMap,
         filteredLogs,
         compYM: boundary.ym0, compY: boundary.year, compM: boundary.month0,
         dateList,
-        periodText: buildPeriodText(baseMin, boundary)
+        periodText: buildPeriodText(baseMin, baseMax, boundary)
     };
 };
 
-let cache = null;
+let cacheMap = new Map();
+let cachedLogsRef = null;
 
-/** 5期生以降の切替が前回と同じならキャッシュを返し、変わっていれば再計算する */
-export const getRecordStats = (isSince5thGen) => {
-    if (!cache || cache.isSince5thGen !== isSince5thGen) {
-        cache = buildRecordStats(isSince5thGen);
+/** 期間と5期生以降の切替の組み合わせごとに結果をキャッシュする */
+export const getRecordStats = (isSince5thGen, periodKey = 'all') => {
+    if (cachedLogsRef !== state.baseLogs) {
+        cacheMap.clear();
+        cachedLogsRef = state.baseLogs;
     }
-    return cache;
+    const effective5th = !!(isSince5thGen && canCompareSince5thGen(periodKey));
+    const cacheKey = `${periodKey}|${effective5th ? '1' : '0'}`;
+    if (!cacheMap.has(cacheKey)) {
+        cacheMap.set(cacheKey, buildRecordStats(effective5th, periodKey));
+    }
+    return cacheMap.get(cacheKey);
 };

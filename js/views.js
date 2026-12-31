@@ -1,9 +1,8 @@
 import { state, genKanji, isActiveMemberInPeriod } from './store.js';
 import { getPeriodAggregate } from './periodStats.js';
 import { assignRanks, barWidthPct, rankRowHtml, rankTableHtml, jsCall, escapeHtml, LABEL_STYLE_BOLD } from './rankUi.js';
-// グループ全体推移ポップアップ（window.openGroupSummaryModal 等の登録もこのimportで行われる）
 import { updateGroupSummary } from './groupSummary.js';
-import { getRecordStats } from './recordStats.js';
+import { getRecordStats, canCompareSince5thGen } from './recordStats.js';
 import { renderRecordRows, MONTHLY_RECORD_TYPES } from './recordRenderers.js';
 import { SPECIAL_DAY_NOTICE, SPECIAL_DAY_RECORD_TYPES } from './config.js';
 
@@ -11,9 +10,6 @@ import { SPECIAL_DAY_NOTICE, SPECIAL_DAY_RECORD_TYPES } from './config.js';
 // 「データ」タブ: ランキング表示
 // ==================================================
 
-/**
- * 期生セレクタを「期間内に1件以上送信のあった期」で作り直す（選択中の値は可能な限り維持）
- */
 const updateGenSelector = (genSel, savedVal, totals) => {
     const activeGens = new Set();
     state.allMembers.forEach(m => {
@@ -28,9 +24,6 @@ const updateGenSelector = (genSel, savedVal, totals) => {
     genSel.value = Array.from(genSel.options).some(o => o.value === savedVal) ? savedVal : "all";
 };
 
-/**
- * 期生絞り込みと在籍判定を通したメンバーを、件数の多い順に並べる
- */
 const buildRanking = (genValue, totals) => {
     return state.allMembers
         .filter(m => {
@@ -63,17 +56,11 @@ const renderRankingTable = (ranking) => {
     area.innerHTML = rankTableHtml(rows);
 };
 
-/**
- * 「データ」タブのメインビュー（ランキング表）を描画する関数
- */
 export const renderRankingView = () => {
     const genSel = document.getElementById('genSelector');
     const currentGen = String(genSel.value);
 
-    // 上部の統計ボックスと同じ期間集計を共有（updateDashboard と二重に計算しない）
     const { totals, filteredLogs } = getPeriodAggregate();
-
-    // グループ全体推移ポップアップ（月間ビューのみ）
     updateGroupSummary(filteredLogs);
 
     updateGenSelector(genSel, currentGen || "all", totals);
@@ -83,9 +70,6 @@ export const renderRankingView = () => {
     renderRankingTable(ranking);
 };
 
-/**
- * 「メンバー」タブのカタログ（一覧）ビューを描画する関数
- */
 export const renderMemberCatalog = () => {
     const genSelector = document.getElementById('genSelector2');
     const selectedGen = String(genSelector.value);
@@ -139,12 +123,21 @@ export const renderMemberCatalog = () => {
 // 「記録」タブ
 // ==================================================
 
-/**
- * 記録の種類に応じて、表の上の情報バー（記録の区分・対象期間・特例の注意書き）を更新する
- */
-const renderRecordInfo = (type, periodText) => {
+/** 選択期間に応じて「五期生開始以降で比較」チェックボックスの有効/無効を同期 */
+export const syncRecord5thGenControl = (periodKey) => {
+    const cb = document.getElementById('recordSince5thGen');
+    const wrap = document.getElementById('recordSince5thGenWrap');
+    if (!cb) return;
+
+    const canUse = canCompareSince5thGen(periodKey);
+    cb.disabled = !canUse;
+    if (!canUse) cb.checked = false;
+    if (wrap) wrap.classList.toggle('is-disabled', !canUse);
+};
+
+const renderRecordInfo = (type, stats) => {
     const isMonthlyRecord = MONTHLY_RECORD_TYPES.includes(type);
-    const activePeriodText = isMonthlyRecord ? periodText.monthly : periodText.daily;
+    const activePeriodText = isMonthlyRecord ? stats.periodText.monthly : stats.periodText.daily;
 
     const infoEndDateEl = document.getElementById('info-end-date');
     if (infoEndDateEl) infoEndDateEl.textContent = activePeriodText;
@@ -160,8 +153,8 @@ const renderRecordInfo = (type, periodText) => {
                    : type.startsWith('group') ? "<span style='color:#4b89dc;'>グループ記録</span>"
                    : "<span style='color:#4b89dc;'>日次記録</span>";
 
-    // 特例日の影響を受ける記録の種類だけ、注意書きを表示する
-    const noticeHtml = SPECIAL_DAY_RECORD_TYPES.includes(type)
+    // 特例日の影響を受ける記録種別かつ、選択期間に特例日が含まれる場合のみ注意書きを表示
+    const noticeHtml = (SPECIAL_DAY_RECORD_TYPES.includes(type) && stats.includesSpecialDay)
         ? `<div style="font-size: 10px; color: #e74c3c; margin-top: 4px; font-weight: normal;">${SPECIAL_DAY_NOTICE}</div>`
         : "";
 
@@ -174,16 +167,19 @@ const renderRecordInfo = (type, periodText) => {
         `;
 };
 
-/**
- * 「記録」タブの各種ランキングを描画する関数
- * 重い集計は recordStats.js（5期生以降の切替ごとにメモ化）、行HTMLは recordRenderers.js が担当する。
- */
 export const renderRecordPage = () => {
     const type = document.getElementById('recordTypeSelector').value;
+    const periodKey = document.getElementById('recordPeriodSelector')?.value || 'all';
     const area = document.getElementById('recordContentArea');
+
+    syncRecord5thGenControl(periodKey);
     const isSince5thGen = document.getElementById('recordSince5thGen')?.checked || false;
 
-    const stats = getRecordStats(isSince5thGen);
-    renderRecordInfo(type, stats.periodText);
-    area.innerHTML = rankTableHtml(renderRecordRows(type, stats));
+    const stats = getRecordStats(isSince5thGen, periodKey);
+    renderRecordInfo(type, stats);
+
+    const rowsHtml = renderRecordRows(type, stats);
+    area.innerHTML = rankTableHtml(
+        rowsHtml || `<tr><td colspan="3" style="text-align:center; padding: 20px; color: #888;">該当データがありません</td></tr>`
+    );
 };
